@@ -274,6 +274,165 @@ DLL 方式は使用しません（共通ライブラリのバージョン差異�
 `ReportGrouping` で `Overwrite` を返すと本体の集計処理をスキップできます。  
 `Reporting` で `Overwrite` を返すと本体の既定報告処理（メッセージボックス表示）をスキップできます。
 
+### 4.5 報告対象の判定
+
+作業データ行を報告の対象に含めるかどうかを、拡張機能に判断してもらうイベントです。
+発生した理由は入力の `Trigger` で区別します（イベントは `ReportTargetJudging` の 1 つだけです）。
+
+| イベント名 | タイミング | InputData | OutputData | NeedWait |
+|---|---|---|---|---|
+| `ReportTargetJudging` | 下の Trigger 一覧を参照 | `ReportTargetInputData` | `ReportTargetOutData` | **`true` 必須** |
+
+`NeedWait: false` のときは起動するだけで結果を読みません（判定は変わりません）。
+
+#### Trigger 一覧
+
+| Trigger | 発生タイミング | `Works` に入る行 | 実行方式 |
+|---|---|---|---|
+| `Startup` | アプリ起動時（データ読み込み後） | 全行 | 裏で実行 |
+| `DataLoaded` | 日付を切り替えて作業データを読み込み直したとき | 全行 | 裏で実行 |
+| `RowAdded` | 行が追加されたとき（貼り付け・挿入など、追加時点で作業時間がある行だけ） | 追加された行 | 裏で実行 |
+| `RowChanged` | プロジェクト・工程・作業内容・タグ・カスタムカラムが変わったとき（メモ・時間の変更は含まない） | 変わった行 | 裏で実行 |
+| `MeasureToggled` | 計測を開始・終了したとき | 開始・終了した行（**作業時間が0でも送る**） | 裏で実行 |
+| `TimeAdded` | 時間調整などで作業時間が0から0以外になったとき | その行 | 裏で実行 |
+| `BeforeReport` | 報告の直前（「一括報告」「作業内容を報告」） | 全行 | 待機（実行中ダイアログあり） |
+
+- **作業時間（計測中の分を含む）が0の行は送りません**（`MeasureToggled` を除く）。コマンドライン長の上限を超えにくくするためです。
+- 「裏で実行」のときは実行中ダイアログを出さず、本体の操作を止めません。行の変更は行ごとに約0.5秒まとめてから送ります。結果が届く前にその行がまた変わっていた場合、その結果は使いません（新しい変更の判定が改めて送られます）。
+- 「裏で実行」のときの上限時間は拡張1つあたり30秒です。超えるとプロセスを終了し、判定は変わりません。
+
+#### ReportTargetInputData
+```json
+{
+  "Trigger": "RowChanged",
+  "WorkDate": "2025-01-15T00:00:00",
+  "Works": [
+    {
+      "Id": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+      "ProjectCode": "001",
+      "ProcessCode": "10",
+      "Content": "昼休み",
+      "Tag": "",
+      "WorkTime": "01:00:00",
+      "AdjustTime": "00:00:00",
+      "CustomItems": {},
+      "IsReportTarget": true
+    }
+  ]
+}
+```
+- `Trigger` は上の一覧の名前（文字列）です。
+- `WorkDate` は表示中の作業データの日付です。
+- `Works[].IsReportTarget` は現在の判定値です。
+
+#### ReportTargetOutData
+```json
+{
+  "ExceptionText": "",
+  "Results": [
+    { "Id": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx", "IsReportTarget": false, "Reason": "作業内容に「昼休み」を含むため対象外" }
+  ]
+}
+```
+
+| フィールド | 型 | 説明 |
+|---|---|---|
+| `Id` | GUID string | 入力の `Works[].Id` をそのまま返す |
+| `IsReportTarget` | bool \| null | `true`: 報告に含める / `false`: 含めない / `null`: 判断しない（現在の判定のまま） |
+| `Reason` | string \| null | 判定の理由（任意）。対象外の行のツールチップに表示される |
+
+- `Results` に含まれない行は、現在の判定のまま変わりません。
+- `Id` は本体の起動中だけ有効な識別子です（起動のたびに変わります）。拡張側で保存して次回に使うことはできません。
+
+#### 判定の使われ方
+
+- 各行の判定は保存しないランタイム状態です（既定は「含める」）。起動時に改めて判定されます。
+- **対象外の行**は、メイン画面で淡く表示され、右下の合計時間に含まれません。
+- 報告（「一括報告」「作業内容を報告」）では、`BeforeReport` の判定のあと、**対象外の行を集計の前に取り除きます**。そのため `ReportGrouping` / `WorkReportGrouping` 以降のイベントの `Works` には対象の行だけが入ります。
+
+#### 複数の拡張を登録した場合
+
+- 各拡張には同じ入力が渡されます（前の拡張の結果は次の拡張に渡りません）。
+- 結果は **AND** で合成します。どれか1つでも `false` なら対象外、`false` が無く `true` があれば対象、どれも判断しなければ現在の判定のままです。
+
+#### 終了コード
+
+| Trigger | `Cancel` / `Fail` | `Overwrite` |
+|---|---|---|
+| `BeforeReport` | 報告を中止する | `Continue` と同じ |
+| それ以外 | 判定を変えない（ログに記録するだけ） | `Continue` と同じ |
+
+裏で実行したときのエラー（`ExceptionText`・異常終了・応答 JSON の解析失敗など）は画面に表示せず、ログに記録して判定を変えません。`BeforeReport` のときは、ほかのイベントと同じくエラーを表示します。
+
+#### サンプル
+
+作業内容に「昼休み」「休憩」を含む行を報告対象外にする拡張です。コンソールアプリ（exe）として作り、`WorkManage.Contracts` パッケージを参照します（`dotnet add package WorkManage.Contracts`）。
+
+```yaml
+Name: BreakTimeExcluder
+Description: 作業内容に「昼休み」「休憩」を含む行を報告対象外にする
+Author: Your Name
+Version: 1.0.0
+Items:
+  - ExType: function
+    Name: ExcludeBreakTime
+    Description: 作業内容に「昼休み」「休憩」を含む行を報告対象外にする
+    ExtensionEventName: ReportTargetJudging
+    Path: BreakTimeExcluder.exe
+    NeedWait: true   # 判定結果を本体に返すので true にする
+```
+
+```csharp
+using WorkManage.InputData;
+using WorkManage.OutputData;
+
+// ReportTargetJudging のサンプル拡張。
+// 作業内容に「昼休み」「休憩」を含む行を報告対象外(false)、それ以外を対象(true)にする。
+//
+// 注意: stdout には出力 JSON だけを書く。ログや診断は stderr に出す。
+
+string[] keywords = ["昼休み", "休憩"];
+
+var output = new ReportTargetOutData();
+try
+{
+    // 起動引数から -d <JSON> を取り出す
+    string? json = null;
+    for (int i = 0; i < args.Length - 1; i++)
+        if (args[i] == "-d") { json = args[i + 1]; break; }
+
+    var input = json is null ? null : ReportTargetInputData.FromJson(json);
+    if (input is null)
+    {
+        Console.Out.Write(output.ToJson(false)); // 判断しない(全行が今の判定のまま)
+        return 0;
+    }
+
+    foreach (var work in input.Works)
+    {
+        var hit = keywords.FirstOrDefault(k => work.Content.Contains(k));
+        output.Results.Add(new ReportTargetResult
+        {
+            Id = work.Id,                   // 入力の Id をそのまま返す
+            IsReportTarget = hit is null,   // 含むなら false(対象外)
+            Reason = hit is null ? null : $"作業内容に「{hit}」を含むため対象外",
+        });
+    }
+
+    Console.Error.WriteLine($"[BreakTimeExcluder] trigger={input.Trigger}, works={input.Works.Count}");
+    Console.Out.Write(output.ToJson(false));
+    return 0; // Continue
+}
+catch (Exception ex)
+{
+    // 想定内のエラーは ExceptionText で本体へ伝える
+    output.ExceptionText = $"BreakTimeExcluder でエラー: {ex.Message}";
+    Console.Error.WriteLine(ex);
+    Console.Out.Write(output.ToJson(false));
+    return 0;
+}
+```
+
 ---
 
 ## 5. ScreenType（スクリーン種別）
@@ -319,6 +478,7 @@ InputData / OutputData に含まれる作業アイテムの形式です。
 | `WorkTime` | TimeSpan string | 計測作業時間（`"HH:mm:ss"` 形式） |
 | `AdjustTime` | TimeSpan string | 調整時間（`"HH:mm:ss"` 形式） |
 | `CustomItems` | object | カスタムカラムの値（キー: `{拡張機能名}.{カラムキー}`） |
+| `IsReportTarget` | bool | 報告対象に含めるか（`ReportTargetJudging` の判定値。既定 `true`）。本体から渡す参考情報で、出力に含めても本体は読まない |
 
 ---
 

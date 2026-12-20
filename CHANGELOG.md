@@ -9,6 +9,12 @@ Release 本文に転記します。次回リリース分は `[Unreleased]` に�
 
 ## [Unreleased]
 
+## [4.1.2] - 2026-12-20
+### 追加
+- 拡張機能イベント `ReportTargetJudging` を追加。作業データ行を報告に含めるかを拡張機能が判定できます。対象外の行はメイン画面で淡く表示され、右下の合計時間と報告に含まれません。起動時・日付の切り替え時・行の追加や変更時・計測の開始と終了時・報告の直前に判定します
+- 拡張機能開発用の WorkManage.Contracts を 1.1.0 に更新（`ReportTargetJudging`・`ReportTargetTrigger`・`ReportTargetInputData`・`ReportTargetOutData` を追加し、`WorkViewItem` に `IsReportTarget` を追加）
+- サンプル拡張 `samples/BreakTimeExcluder`（作業内容に「昼休み」「休憩」を含む行を報告対象外にする）を追加
+
 ## [4.1.1] - 2026-12-10
 ### 変更
 - カスタム休日の設定ファイルを年月ごとに分けるようにしました（`custom-2026-12.txt` の形式）。これまでの `custom.txt` は設定画面を開いたときに自動で年月別へ振り分けます

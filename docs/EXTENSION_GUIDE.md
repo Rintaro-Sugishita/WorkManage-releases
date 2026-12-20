@@ -83,15 +83,17 @@ Items:
 | `WorkReportGrouping` / `WorkReportConfirming` / `WorkReporting` / `WorkReported` | 「作業内容を報告」の各段階 | `ReportingInputData` / `ReportingOutData` |
 | `OvertimeSelecting` / `OvertimeSelected` / `OvertimeCommitting` | 残業入力の各段階 | 残業関連 DTO |
 | `CopyLog` / `SavedProject` | ログコピー・プロジェクト保存 | 各対応 DTO |
+| `ReportTargetJudging` | 作業行を報告対象に含めるかの判定（起動時・行の変更時・報告前など。[5.1 章](#51-報告対象の判定reporttargetjudging)） | `ReportTargetInputData` / `ReportTargetOutData` |
 
 代表的な DTO（`WorkManage.InputData` / `WorkManage.OutputData`）:
 
 - `ReportingInputData` … `Works`(作業行), `StartTime`, `EndTime`
 - `TimeSelectInputData` … `SelectedDate`, `StartTime`, `EndTime`
 - `SavingInputData` … `Works`, `Date`
+- `ReportTargetInputData` … `Trigger`(発生理由), `WorkDate`, `Works` / `ReportTargetOutData` … `Results`(`Id`, `IsReportTarget`, `Reason`)
 - 出力系はすべて `OutputBase` を継承し、`ExceptionText` を持ちます。
 
-作業行 1件は `WorkManage.Data.WorkViewItem`（`ProjectCode` / `ProjectName` / `Content` / `Tag` / `Memo` / `ProcessCode` / `ProcessName` / `WorkTime` / `WorkDay` / `CustomItems` など）で表されます。
+作業行 1件は `WorkManage.Data.WorkViewItem`（`ProjectCode` / `ProjectName` / `Content` / `Tag` / `Memo` / `ProcessCode` / `ProcessName` / `WorkTime` / `WorkDay` / `CustomItems` / `IsReportTarget` など）で表されます。
 
 ---
 
@@ -127,6 +129,100 @@ return 0; // 0 = Continue（続行）
 - 入力/出力の JSON 変換は各 DTO の `FromJson` / `ToJson`（`WorkManage.Contracts` が提供）を使う。
 - `-d` の次の引数が入力 JSON（`ProcessStartInfo.ArgumentList` 渡しなので手動アンエスケープ不要）。
 - `NeedWait: true` のイベントでは stdout の JSON と終了コードが本体に読まれる。
+
+### 5.1 報告対象の判定（`ReportTargetJudging`）
+
+作業行を報告に含めるかどうかを拡張で決めるイベントです。拡張が「含めない」と返した行は、メイン画面で淡く表示され、右下の合計時間と報告に含まれなくなります。
+
+- 発生した理由は入力の `Trigger` で分かります。
+
+  | `Trigger` | いつ | 送られる行 |
+  |---|---|---|
+  | `Startup` | アプリ起動時 | 全行 |
+  | `DataLoaded` | 日付を切り替えたとき | 全行 |
+  | `RowAdded` | 作業時間を持った行が追加されたとき（貼り付けなど） | 追加された行 |
+  | `RowChanged` | プロジェクト・工程・作業内容・タグ・カスタムカラムが変わったとき | 変わった行 |
+  | `MeasureToggled` | 計測を開始・終了したとき | 開始・終了した行（作業時間0でも送る） |
+  | `TimeAdded` | 時間調整などで作業時間が0から0以外になったとき | その行 |
+  | `BeforeReport` | 報告の直前 | 全行 |
+
+- 作業時間が0の行は送られません（`MeasureToggled` を除く）。
+- `BeforeReport` 以外は裏で実行され、実行中ダイアログは出ません。エラーは画面に出ずログに残るだけです。
+- `Results` には行ごとに `Id`（入力の `Id` をそのまま）と `IsReportTarget`（`true`=含める / `false`=含めない / `null`=判断しない）、任意で `Reason`（ツールチップに表示）を返します。返さなかった行は今の判定のままです。
+- 複数の拡張があるときは AND で合成します（どれか1つでも `false` なら対象外）。
+- `BeforeReport` で `Cancel` / `Fail` を返すと報告を中止します。それ以外の Trigger では判定が変わらないだけです。
+- `NeedWait: true` で登録してください（`false` だと結果が読まれません）。
+
+詳しい仕様は [拡張機能インターフェース仕様書](https://github.com/Rintaro-Sugishita/WorkManage-releases/blob/master/docs/extension-interface-spec.md) の「4.5 報告対象の判定」を参照してください。
+
+#### サンプル: 休憩の行を報告対象外にする
+
+作業内容に「昼休み」「休憩」を含む行を対象外にする拡張です。exe と YAML を同じフォルダに置き、YAML を設定画面の「拡張機能」タブからインポートします。
+
+```yaml
+Name: BreakTimeExcluder
+Description: 作業内容に「昼休み」「休憩」を含む行を報告対象外にする
+Author: Your Name
+Version: 1.0.0
+Items:
+  - ExType: function
+    Name: ExcludeBreakTime
+    Description: 作業内容に「昼休み」「休憩」を含む行を報告対象外にする
+    ExtensionEventName: ReportTargetJudging
+    Path: BreakTimeExcluder.exe
+    NeedWait: true   # 判定結果を本体に返すので true にする
+```
+
+```csharp
+using WorkManage.InputData;
+using WorkManage.OutputData;
+
+// ReportTargetJudging のサンプル拡張。
+// 作業内容に「昼休み」「休憩」を含む行を報告対象外(false)、それ以外を対象(true)にする。
+//
+// 注意: stdout には出力 JSON だけを書く。ログや診断は stderr に出す。
+
+string[] keywords = ["昼休み", "休憩"];
+
+var output = new ReportTargetOutData();
+try
+{
+    // 起動引数から -d <JSON> を取り出す
+    string? json = null;
+    for (int i = 0; i < args.Length - 1; i++)
+        if (args[i] == "-d") { json = args[i + 1]; break; }
+
+    var input = json is null ? null : ReportTargetInputData.FromJson(json);
+    if (input is null)
+    {
+        Console.Out.Write(output.ToJson(false)); // 判断しない(全行が今の判定のまま)
+        return 0;
+    }
+
+    foreach (var work in input.Works)
+    {
+        var hit = keywords.FirstOrDefault(k => work.Content.Contains(k));
+        output.Results.Add(new ReportTargetResult
+        {
+            Id = work.Id,                   // 入力の Id をそのまま返す
+            IsReportTarget = hit is null,   // 含むなら false(対象外)
+            Reason = hit is null ? null : $"作業内容に「{hit}」を含むため対象外",
+        });
+    }
+
+    Console.Error.WriteLine($"[BreakTimeExcluder] trigger={input.Trigger}, works={input.Works.Count}");
+    Console.Out.Write(output.ToJson(false));
+    return 0; // Continue
+}
+catch (Exception ex)
+{
+    // 想定内のエラーは ExceptionText で本体へ伝える
+    output.ExceptionText = $"BreakTimeExcluder でエラー: {ex.Message}";
+    Console.Error.WriteLine(ex);
+    Console.Out.Write(output.ToJson(false));
+    return 0;
+}
+```
 
 ---
 
